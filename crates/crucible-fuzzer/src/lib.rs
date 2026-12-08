@@ -36,6 +36,8 @@ pub use crucible_fuzz_runtime::{
 };
 // Re-export serde_json for generated from_name_and_params code
 pub use crucible_fuzz_runtime::cmin;
+// Auto-dictionary (FUZZ_DICT); the generated harness seeds it through this path.
+pub use crucible_fuzz_runtime::dictionary;
 pub use crucible_fuzz_runtime::SuccessPatternMetadata;
 pub use crucible_fuzz_runtime::SuccessTrimStage;
 pub use serde_json;

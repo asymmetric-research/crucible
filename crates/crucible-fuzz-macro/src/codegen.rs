@@ -17,6 +17,18 @@ pub fn init_coverage_totals(mod_name: &syn::Ident) -> proc_macro2::TokenStream {
     }
 }
 
+/// Seed the auto-dictionary (`FUZZ_DICT`) with the comparison constants of the programs that
+/// `setup()` loaded. It runs once per process, before workers start, so each worker has the seed.
+pub fn seed_dictionary() -> proc_macro2::TokenStream {
+    quote! {
+        if crucible_fuzzer::dictionary::enabled() {
+            let __constants = template_fixture.ctx.get_comparison_constants();
+            crucible_fuzzer::dictionary::seed(__constants.iter().copied());
+            eprintln!("[DICT] seeded with {} constants", __constants.len());
+        }
+    }
+}
+
 pub fn init_program_binaries(mod_name: &syn::Ident) -> proc_macro2::TokenStream {
     quote! {
         let mut program_binaries: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
@@ -82,6 +94,7 @@ pub fn template_setup(
     let init_totals = init_coverage_totals(mod_name);
     let init_binaries = init_program_binaries(mod_name);
     let init_dwarf = init_dwarf_maps(mod_name);
+    let seed_dictionary = seed_dictionary();
 
     quote! {
         // Always enable tracing for initial fixture setup so corpus loading
@@ -102,6 +115,7 @@ pub fn template_setup(
             #init_binaries
             #init_dwarf
         }
+        #seed_dictionary
     }
 }
 

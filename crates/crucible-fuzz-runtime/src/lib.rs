@@ -1,6 +1,7 @@
 pub mod action;
 pub mod cmin;
 pub mod coverage_utils;
+pub mod dictionary;
 pub mod generator;
 pub mod input;
 pub mod mutators;

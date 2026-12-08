@@ -1700,6 +1700,70 @@ pub fn tx_result_to_outcome(result: litesvm::types::TransactionResult) -> TxOutc
     outcome
 }
 
+/// The coverage totals and comparison constants of one program, from one static analysis.
+struct ProgramAnalysis {
+    /// Edges of the conditional jumps in the CFG nodes that the BFS visits.
+    total_edges: usize,
+    /// Instructions in the CFG nodes that the BFS visits.
+    total_instructions: usize,
+    /// The constants that the program compares values against, sorted and deduplicated.
+    comparison_constants: Vec<u64>,
+}
+
+/// The constants that `insn` compares a value against. They seed the dictionary.
+///
+/// - A conditional jump against an immediate (`jle r1, 7`) gives the immediate in two forms. The
+///   VM sign-extends it before it compares, so `-65` becomes `0xffff_ffff_ffff_ffbf`, which a
+///   `u32` parameter cannot hold; its low 32 bits (`0xffff_ffbf`) can. Only SBPFv3 has 32-bit
+///   jumps; in SBPFv2 the same opcode class is multiply and divide.
+/// - A 64-bit load (`lddw`) gives its value, unless the value is a VM address. A jump immediate
+///   has only 32 bits, so the compiler loads a larger constant into a register and then compares
+///   two registers. `Analysis` joins the two halves of the `lddw` into one value.
+fn comparison_constants(
+    insn: &solana_sbpf::ebpf::Insn,
+    version: solana_sbpf::program::SBPFVersion,
+) -> impl Iterator<Item = u64> {
+    use solana_sbpf::ebpf;
+    let is_jump = coverage::is_conditional_branch_opcode(insn.opc)
+        && (insn.opc & ebpf::BPF_CLS_MASK == ebpf::BPF_JMP64 || version.enable_jmp32());
+    let against_immediate = insn.opc & ebpf::BPF_X == 0;
+    let value = insn.imm as u64;
+    let low_32_bits = insn.imm as u32 as u64;
+    let (first, second) = if is_jump && against_immediate {
+        (Some(value), Some(low_32_bits))
+    } else if insn.opc == ebpf::LD_DW_IMM && !is_vm_address(value) {
+        (Some(value), None)
+    } else {
+        (None, None)
+    };
+    first.into_iter().chain(second)
+}
+
+/// True if `v` is an address in the bytecode, stack, heap or input region. Programs load such
+/// addresses as 64-bit constants, for example their read-only data and the heap start. An address
+/// is less than `MAX_ACCOUNT_DATA_LEN` (10 MiB) past its region start: a program is stored in an
+/// account, so its code and data are not larger, and the heap and stack are smaller. A number
+/// such as 10 SOL in lamports is much farther from a region start.
+fn is_vm_address(v: u64) -> bool {
+    use solana_sbpf::ebpf::{MM_BYTECODE_START, MM_INPUT_START, MM_REGION_SIZE};
+    (MM_BYTECODE_START..MM_INPUT_START + MM_REGION_SIZE).contains(&v)
+        && v % MM_REGION_SIZE < solana_transaction_context::MAX_ACCOUNT_DATA_LEN
+}
+
+// The memory layout that `is_vm_address` assumes: the four regions follow each other from region
+// 1 (region 0 holds small numbers), and 10 MiB fits in a region. A solana-sbpf update that
+// changes this fails the build here.
+const _: () = {
+    use solana_sbpf::ebpf::{
+        MM_BYTECODE_START, MM_HEAP_START, MM_INPUT_START, MM_REGION_SIZE, MM_STACK_START,
+    };
+    assert!(MM_BYTECODE_START == MM_REGION_SIZE);
+    assert!(MM_STACK_START == MM_BYTECODE_START + MM_REGION_SIZE);
+    assert!(MM_HEAP_START == MM_STACK_START + MM_REGION_SIZE);
+    assert!(MM_INPUT_START == MM_HEAP_START + MM_REGION_SIZE);
+    assert!(solana_transaction_context::MAX_ACCOUNT_DATA_LEN < MM_REGION_SIZE);
+};
+
 // Re-export types needed by generated code
 pub mod fuzz_types {
     pub use solana_program_runtime::invoke_context::{Executable, InvokeContext};
@@ -1767,6 +1831,9 @@ pub struct TestContext {
     /// Arc-wrapped: set once during setup, shared cheaply across multicore fixture clones.
     /// Value is (total_edges, total_instructions).
     program_coverage_totals: Arc<HashMap<Pubkey, (usize, usize)>>,
+    /// Comparison constants of the loaded programs, from the same analysis as the totals.
+    /// The fuzz harness seeds its auto-dictionary with them (`FUZZ_DICT`).
+    comparison_constants: Arc<Vec<u64>>,
     /// Snapshot of initial state for fast restore (always-on in fuzz mode)
     pub snapshot: Option<snapshot::SvmSnapshot>,
     /// Tracks dirty accounts across all transactions in an iteration
@@ -1802,6 +1869,7 @@ impl Clone for TestContext {
             programs: self.programs.clone(),
             tracked_accounts: self.tracked_accounts.clone(),
             program_coverage_totals: self.program_coverage_totals.clone(),
+            comparison_constants: self.comparison_constants.clone(),
             // Snapshot is not cloned — only the template fixture owns it
             snapshot: None,
             // Fresh tracker for each clone
@@ -1916,6 +1984,7 @@ impl TestContext {
             programs: std::sync::Arc::new(Vec::new()),
             tracked_accounts: Arc::new(HashSet::new()),
             program_coverage_totals: Arc::new(HashMap::new()),
+            comparison_constants: Arc::new(Vec::new()),
             snapshot: None,
             dirty_tracker: snapshot::DirtyTracker::new(),
             account_mutation: account_mutation::config_from_env(),
@@ -1945,9 +2014,12 @@ impl TestContext {
     /// Only counts edges from conditional jump instructions (matching runtime tracking).
     /// Used for coverage percentage calculation.
     pub fn analyze_program_coverage(program_data: &[u8]) -> Option<(usize, usize)> {
+        Self::analyze_program(program_data).map(|a| (a.total_edges, a.total_instructions))
+    }
+
+    fn analyze_program(program_data: &[u8]) -> Option<ProgramAnalysis> {
         use solana_sbpf::elf::Executable;
         use solana_sbpf::program::BuiltinProgram;
-        use solana_sbpf::static_analysis::Analysis;
         use solana_sbpf::vm::ContextObject;
 
         struct DummyContext;
@@ -1965,7 +2037,15 @@ impl TestContext {
 
         let loader = Arc::new(BuiltinProgram::<DummyContext>::new_mock());
         let executable = Executable::from_elf(program_data, loader).ok()?;
-        let analysis = Analysis::from_executable(&executable).ok()?;
+        Self::analyze_executable(&executable)
+    }
+
+    /// [`Self::analyze_program`] for an executable that is already loaded. The tests assemble
+    /// theirs from sBPF assembly.
+    fn analyze_executable<C: solana_sbpf::vm::ContextObject>(
+        executable: &solana_sbpf::elf::Executable<C>,
+    ) -> Option<ProgramAnalysis> {
+        let analysis = solana_sbpf::static_analysis::Analysis::from_executable(executable).ok()?;
 
         // BFS from entrypoint + all registered function entries to find reachable CFG nodes.
         // Function entries are seeded because CALL targets are encoded in instruction
@@ -2019,7 +2099,19 @@ impl TestContext {
             }
         }
 
-        Some((total_conditional, total_instructions))
+        let version = executable.get_sbpf_version();
+        let mut constants: Vec<u64> = analysis
+            .instructions
+            .iter()
+            .flat_map(|insn| comparison_constants(insn, version))
+            .collect();
+        constants.sort_unstable();
+        constants.dedup();
+        Some(ProgramAnalysis {
+            total_edges: total_conditional,
+            total_instructions,
+            comparison_constants: constants,
+        })
     }
 
     pub fn add_program(&mut self, program_id: &Pubkey, program_path: &str) -> Result<()> {
@@ -2064,12 +2156,14 @@ impl TestContext {
             program_data
         };
 
-        // Run static analysis to get total edge and instruction count for coverage percentages
-        if let Some((total_edges, total_instructions)) =
-            Self::analyze_program_coverage(program_data)
-        {
-            Arc::make_mut(&mut self.program_coverage_totals)
-                .insert(*program_id, (total_edges, total_instructions));
+        // One static analysis: coverage totals for the percentages, and the comparison
+        // constants for the fuzz harness's auto-dictionary.
+        if let Some(analysis) = Self::analyze_program(program_data) {
+            Arc::make_mut(&mut self.program_coverage_totals).insert(
+                *program_id,
+                (analysis.total_edges, analysis.total_instructions),
+            );
+            Arc::make_mut(&mut self.comparison_constants).extend(analysis.comparison_constants);
         }
 
         self.svm
@@ -2140,6 +2234,7 @@ impl TestContext {
             programs: self.programs.clone(),
             tracked_accounts: self.tracked_accounts.clone(),
             program_coverage_totals: self.program_coverage_totals.clone(),
+            comparison_constants: self.comparison_constants.clone(),
             snapshot: None,
             dirty_tracker: snapshot::DirtyTracker::new(),
             account_mutation: self.account_mutation.clone(),
@@ -2365,6 +2460,12 @@ impl TestContext {
     /// Used by the fuzzer to calculate coverage percentages.
     pub fn get_program_coverage_totals(&self) -> &HashMap<Pubkey, (usize, usize)> {
         &self.program_coverage_totals
+    }
+
+    /// Comparison constants of all loaded programs: conditional-jump immediates and 64-bit
+    /// loads in their code. The fuzz harness seeds its auto-dictionary with these.
+    pub fn get_comparison_constants(&self) -> &[u64] {
+        &self.comparison_constants
     }
 
     /// Get program binaries for CFG analysis.
@@ -5959,6 +6060,96 @@ mod tests {
     // Change 3: Entry-point-aware analyze_program_coverage — BFS from
     //           entrypoint + function entries, only counting reachable code
     // =========================================================================
+
+    #[test]
+    fn real_program_gives_constants_but_no_addresses() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        std::env::remove_var("FUZZ_PROGRAM_SO");
+
+        let mut ctx = TestContext::new();
+        ctx.add_program(&Pubkey::new_unique(), &find_test_so())
+            .unwrap();
+        let c = ctx.get_comparison_constants();
+        assert!(c.len() > 100, "an Anchor program has many: {}", c.len());
+        // The loader writes the addresses of read-only data into `lddw` instructions.
+        assert!(!c.iter().any(|&v| is_vm_address(v)), "no VM addresses");
+    }
+
+    use solana_sbpf::program::SBPFVersion;
+
+    /// The constants that the analysis collects from `src`, an sBPF assembly program.
+    fn asm_constants(version: SBPFVersion, src: &str) -> Vec<u64> {
+        use solana_program_runtime::invoke_context::InvokeContext;
+        use solana_sbpf::{assembler::assemble, program::BuiltinProgram, vm::Config};
+        let config = Config {
+            enabled_sbpf_versions: version..=version,
+            ..Config::default()
+        };
+        let loader = Arc::new(BuiltinProgram::<InvokeContext>::new_loader(config));
+        let executable = assemble(src, loader).unwrap();
+        TestContext::analyze_executable(&executable)
+            .unwrap()
+            .comparison_constants
+    }
+
+    #[test]
+    fn asm_jumps_and_loads_give_their_constants() {
+        let src = "
+            jeq r1, 42, end
+            jsgt r1, -65, end
+            ja next
+            next:
+            lddw r2, 0x1122334455667788
+            jne r1, r2, end
+            lddw r3, 0x100000120
+            lddw r4, 0x300000000
+            lddw r5, 10000000000
+            end:
+            exit";
+        // Sorted: 42, -65 zero-extended, 10 SOL in lamports, the 64-bit constant, -65
+        // sign-extended. The register compare, `ja`, and the read-only data and heap addresses
+        // add nothing.
+        assert_eq!(
+            asm_constants(SBPFVersion::V0, src),
+            [
+                42,
+                0xffff_ffbf,
+                10_000_000_000,
+                0x1122_3344_5566_7788,
+                0xffff_ffff_ffff_ffbf
+            ]
+        );
+    }
+
+    #[test]
+    fn asm_class_0x06_is_a_jump_only_in_v3() {
+        // SBPFv3 uses this opcode class for 32-bit jumps, SBPFv2 for multiply and divide. A
+        // 32-bit jump gives both forms of its immediate, as a 64-bit jump does.
+        let jump = "jeq32 r1, -5, end\n end:\n exit";
+        assert_eq!(
+            asm_constants(SBPFVersion::V3, jump),
+            [0xffff_fffb, 0xffff_ffff_ffff_fffb]
+        );
+        assert!(asm_constants(SBPFVersion::V2, "udiv32 r1, 7\n exit").is_empty());
+    }
+
+    #[test]
+    fn is_vm_address_edges() {
+        use solana_sbpf::ebpf::{MM_BYTECODE_START, MM_INPUT_START, MM_REGION_SIZE};
+        use solana_transaction_context::MAX_ACCOUNT_DATA_LEN as MAX;
+        for (v, address) in [
+            (MAX - 1, false), // a small number
+            (MM_BYTECODE_START - 1, false),
+            (MM_BYTECODE_START, true),
+            (MM_BYTECODE_START + MAX - 1, true),
+            (MM_BYTECODE_START + MAX, false),
+            (MM_INPUT_START + MAX - 1, true),
+            (MM_INPUT_START + MAX, false),
+            (MM_INPUT_START + MM_REGION_SIZE, false),
+        ] {
+            assert_eq!(is_vm_address(v), address, "{v:#x}");
+        }
+    }
 
     #[test]
     fn analyze_program_coverage_returns_nonzero_for_valid_binary() {

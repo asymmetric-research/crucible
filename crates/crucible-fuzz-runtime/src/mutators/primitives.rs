@@ -1,6 +1,8 @@
 use libafl_bolts::rands::Rand;
 use std::num::NonZeroUsize;
 
+use crate::dictionary::{self, Dictionary};
+
 /// Helper: call rng.below() with a usize, handling the NonZeroUsize requirement.
 /// Returns 0 if n == 0.
 #[inline]
@@ -8,6 +10,23 @@ pub fn rand_below<R: Rand>(rng: &mut R, n: usize) -> usize {
     match NonZeroUsize::new(n) {
         Some(nz) => rng.below(nz),
         None => 0,
+    }
+}
+
+/// Take a value from the auto-dictionary half the time, if there is one (`pick` may still find
+/// none in range). Without a dictionary it returns before the coin flip, so it draws nothing from
+/// `rng`.
+#[inline]
+fn dict_draw<R: Rand, T>(
+    dictionary: Option<&Dictionary>,
+    rng: &mut R,
+    pick: impl FnOnce(&Dictionary, &mut R) -> Option<T>,
+) -> Option<T> {
+    let dictionary = dictionary?;
+    if rand_below(rng, 2) == 0 {
+        pick(dictionary, rng)
+    } else {
+        None
     }
 }
 
@@ -85,6 +104,9 @@ pub fn gen_u64<R: Rand>(rng: &mut R, lo: u64, hi: u64) -> u64 {
         return lo;
     }
     if rand_below(rng, 4) == 0 {
+        if let Some(v) = dict_draw(dictionary::get(), rng, |d, r| d.pick_u64(lo, hi, r)) {
+            return v;
+        }
         if let Some(v) = pick_interesting_u64(lo, hi, rng) {
             return v;
         }
@@ -103,6 +125,9 @@ pub fn gen_i64<R: Rand>(rng: &mut R, lo: i64, hi: i64) -> i64 {
         return lo;
     }
     if rand_below(rng, 4) == 0 {
+        if let Some(v) = dict_draw(dictionary::get(), rng, |d, r| d.pick_i64(lo, hi, r)) {
+            return v;
+        }
         if let Some(v) = pick_interesting_i64(lo, hi, rng) {
             return v;
         }
@@ -122,7 +147,9 @@ pub fn mutate_u64<R: Rand>(val: &mut u64, lo: u64, hi: u64, rng: &mut R) {
     let choice = rand_below(rng, 100);
     if choice < 40 {
         // Interesting value (zero-alloc)
-        if let Some(v) = pick_interesting_u64(lo, hi, rng) {
+        if let Some(v) = dict_draw(dictionary::get(), rng, |d, r| d.pick_u64(lo, hi, r)) {
+            *val = v;
+        } else if let Some(v) = pick_interesting_u64(lo, hi, rng) {
             *val = v;
         } else {
             *val = gen_range_u64(rng, lo, hi);
@@ -191,7 +218,9 @@ pub fn mutate_i64<R: Rand>(val: &mut i64, lo: i64, hi: i64, rng: &mut R) {
     let choice = rand_below(rng, 100);
     if choice < 40 {
         // Boundary values (zero-alloc)
-        if let Some(v) = pick_interesting_i64(lo, hi, rng) {
+        if let Some(v) = dict_draw(dictionary::get(), rng, |d, r| d.pick_i64(lo, hi, r)) {
+            *val = v;
+        } else if let Some(v) = pick_interesting_i64(lo, hi, rng) {
             *val = v;
         } else {
             *val = lo.wrapping_add((rng.next() % range) as i64);
@@ -384,5 +413,19 @@ pub fn mutate_i128<R: Rand>(val: &mut i128, lo: i128, hi: i128, rng: &mut R) {
     } else {
         let raw = ((rng.next() as u128) << 64) | (rng.next() as u128);
         *val = lo.wrapping_add((raw % range) as i128);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libafl_bolts::rands::StdRand;
+
+    #[test]
+    fn no_dictionary_no_rng_draw() {
+        let mut rng = StdRand::with_seed(9);
+        let mut twin = rng;
+        assert_eq!(dict_draw(None, &mut rng, |_, _| Some(5)), None);
+        assert_eq!(rng.next(), twin.next());
     }
 }

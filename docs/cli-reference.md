@@ -83,6 +83,7 @@ crucible run myproject invariant_test --release --stateful --max-depth 20 -j 4
 |----------|-------------|
 | `FUZZ_VERBOSE=1` | Enable verbose harness output |
 | `FUZZ_STATS_CSV=<path>` | Write per-second stats to CSV file for benchmarking |
+| `FUZZ_DICT=1` | Let integer parameters take the program's compare constants ([Auto-Dictionary](writing-tests.md#auto-dictionary)) |
 
 ## `crucible list`
 

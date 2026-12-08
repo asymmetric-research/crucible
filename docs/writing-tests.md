@@ -111,6 +111,15 @@ pub fn action_stake(
 
 ---
 
+## Auto-Dictionary
+
+Set `FUZZ_DICT=1` to let integer parameters (`u8` to `u64`, `i8` to `i64`, `usize`) take the
+constants the program compares against: the conditional-jump immediates and 64-bit loads in its
+code. The log shows `[DICT] seeded with N constants`. A parameter still keeps to its `#[range]`.
+It is off by default.
+
+---
+
 ## Account-Mutation Checks
 
 Run a harness with `--mutate-accounts` to probe common missing account checks:
