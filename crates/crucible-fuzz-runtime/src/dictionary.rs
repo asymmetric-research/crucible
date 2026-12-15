@@ -34,13 +34,14 @@ pub fn get() -> Option<&'static Dictionary> {
 }
 
 impl Dictionary {
-    /// The distinct values, sorted once as `u64` and once as `i64`.
+    /// The distinct values, sorted once as `u64` and once as signed numbers (`signed_readings`).
     pub fn new(values: impl IntoIterator<Item = u64>) -> Self {
         let mut unsigned: Vec<u64> = values.into_iter().collect();
         unsigned.sort_unstable();
         unsigned.dedup();
-        let mut signed: Vec<i64> = unsigned.iter().map(|&v| v as i64).collect();
+        let mut signed: Vec<i64> = unsigned.iter().copied().flat_map(signed_readings).collect();
         signed.sort_unstable();
+        signed.dedup();
         Dictionary { unsigned, signed }
     }
 
@@ -49,7 +50,7 @@ impl Dictionary {
         pick(&self.unsigned, lo, hi, rng)
     }
 
-    /// A value whose `i64` reading is in `[lo, hi)`, or None.
+    /// A signed reading in `[lo, hi)`, or None.
     pub fn pick_i64<R: Rand>(&self, lo: i64, hi: i64, rng: &mut R) -> Option<i64> {
         pick(&self.signed, lo, hi, rng)
     }
@@ -61,6 +62,20 @@ fn pick<T: Copy + Ord, R: Rand>(sorted: &[T], lo: T, hi: T, rng: &mut R) -> Opti
     let from = sorted.partition_point(|&v| v < lo);
     let to = sorted.partition_point(|&v| v < hi);
     (from < to).then(|| sorted[from + rand_below(rng, to - from)])
+}
+
+/// `v` as an `i64` and, if it fits in 8, 16 or 32 bits, as a signed number of that width. A program
+/// can load a narrow signed field without sign extension and compare it with the bit pattern: for
+/// an `i8`, `-7` as `0xf9`.
+fn signed_readings(v: u64) -> impl Iterator<Item = i64> {
+    [
+        Some(v as i64),
+        u8::try_from(v).ok().map(|n| n as i8 as i64),
+        u16::try_from(v).ok().map(|n| n as i16 as i64),
+        u32::try_from(v).ok().map(|n| n as i32 as i64),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -97,6 +112,17 @@ mod tests {
         assert_eq!(
             d.pick_i64(-10_000, 0, &mut StdRand::with_seed(2)),
             Some(-5_000)
+        );
+    }
+
+    #[test]
+    fn narrow_values_also_give_their_signed_reading() {
+        // -7 as an i8, -300 as an i16, -5000 as an i32. A value wider than 32 bits gives no
+        // narrow reading: 0x1_0000_ffff does not give -1.
+        let d = Dictionary::new([0xf9, 0xfed4, 0xffff_ec78, 0x1_0000_ffff]);
+        assert_eq!(
+            d.signed,
+            [-5_000, -300, -7, 0xf9, 0xfed4, 0xffff_ec78, 0x1_0000_ffff]
         );
     }
 }

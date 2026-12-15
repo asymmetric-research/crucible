@@ -55,6 +55,7 @@ pub fn stateful_mode(
     };
 
     let template_setup_code = codegen::template_setup(fixture_name, mod_name);
+    let seed_dictionary = codegen::seed_dictionary(contexts);
 
     // Extra context helpers for the parent quote block (snapshot + swap-out)
     let extra_take_snapshot = codegen::stateful_extra_take_snapshot(contexts);
@@ -174,6 +175,7 @@ pub fn stateful_mode(
             // Account novelty bitmap: tracks per-account (pubkey, exponentially-binned state)
             // Setup fixture (always with tracing initially for coverage baseline)
             #template_setup_code
+            #seed_dictionary
 
             // Take snapshot of initial state (all contexts)
             #[allow(unused_mut)]

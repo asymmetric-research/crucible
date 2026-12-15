@@ -20,6 +20,7 @@ pub fn singlecore_mode(
 ) -> proc_macro2::TokenStream {
     let monitor_setup = codegen::monitor_setup(mod_name);
     let common_fuzz_setup = codegen::common_fuzz_setup(mod_name, fixture_name);
+    let seed_dictionary = codegen::seed_dictionary(contexts);
     let exit_handlers_setup = codegen::exit_handlers_setup(mod_name);
     let observer_feedback_setup = codegen::singlecore_observer_feedback(mod_name);
 
@@ -241,6 +242,7 @@ pub fn singlecore_mode(
                 let scheduler = PowerQueueScheduler::new(&mut state, &edges_observer, PowerSchedule::explore());
 
                 #common_fuzz_setup
+                #seed_dictionary
                 #harness_wrapper_code
 
                 let mut fuzzer = StdFuzzer::new(scheduler, feedback, objective);

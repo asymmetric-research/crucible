@@ -17,7 +17,7 @@ pub fn multicore_mode(
     contexts: &[syn::Ident],
 ) -> proc_macro2::TokenStream {
     let init_coverage_totals = codegen::init_coverage_totals(mod_name);
-    let seed_dictionary = codegen::seed_dictionary();
+    let seed_dictionary = codegen::seed_dictionary(contexts);
 
     // Conditional code for structured vs arbitrary mode
     let unstructured_init = if structured {
