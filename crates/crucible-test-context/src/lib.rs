@@ -1710,54 +1710,92 @@ struct ProgramAnalysis {
     comparison_constants: Vec<u64>,
 }
 
-/// The constants that `insn` compares a value against. They seed the dictionary.
+/// The constants that `insn` compares a value against. They seed the dictionary. `next` is the
+/// instruction after it.
 ///
 /// - A conditional jump against an immediate (`jle r1, 7`) gives the immediate in two forms. The
 ///   VM sign-extends it before it compares, so `-65` becomes `0xffff_ffff_ffff_ffbf`, which a
 ///   `u32` parameter cannot hold; its low 32 bits (`0xffff_ffbf`) can. Only SBPFv3 has 32-bit
 ///   jumps; in SBPFv2 the same opcode class is multiply and divide.
-/// - A 64-bit load (`lddw`) gives its value, unless the value is a VM address. A jump immediate
-///   has only 32 bits, so the compiler loads a larger constant into a register and then compares
-///   two registers. `Analysis` joins the two halves of the `lddw` into one value.
+/// - A load of a wide constant (`wide_constant`) gives its value, unless the value is a VM address.
+///   A jump immediate has only 32 bits, so the compiler loads a larger constant into a register
+///   and then compares two registers.
 fn comparison_constants(
     insn: &solana_sbpf::ebpf::Insn,
+    next: Option<&solana_sbpf::ebpf::Insn>,
     version: solana_sbpf::program::SBPFVersion,
 ) -> impl Iterator<Item = u64> {
     use solana_sbpf::ebpf;
     let is_jump = coverage::is_conditional_branch_opcode(insn.opc)
         && (insn.opc & ebpf::BPF_CLS_MASK == ebpf::BPF_JMP64 || version.enable_jmp32());
     let against_immediate = insn.opc & ebpf::BPF_X == 0;
-    let value = insn.imm as u64;
-    let low_32_bits = insn.imm as u32 as u64;
     let (first, second) = if is_jump && against_immediate {
-        (Some(value), Some(low_32_bits))
-    } else if insn.opc == ebpf::LD_DW_IMM && !is_vm_address(value) {
-        (Some(value), None)
+        (Some(insn.imm as u64), Some(insn.imm as u32 as u64))
     } else {
-        (None, None)
+        let value = wide_constant(insn, next, version).filter(|&v| !is_vm_address(v, version));
+        (value, None)
     };
     first.into_iter().chain(second)
 }
 
-/// True if `v` is an address in the bytecode, stack, heap or input region. Programs load such
-/// addresses as 64-bit constants, for example their read-only data and the heap start. An address
-/// is less than `MAX_ACCOUNT_DATA_LEN` (10 MiB) past its region start: a program is stored in an
-/// account, so its code and data are not larger, and the heap and stack are smaller. A number
-/// such as 10 SOL in lamports is much farther from a region start.
-fn is_vm_address(v: u64) -> bool {
-    use solana_sbpf::ebpf::{MM_BYTECODE_START, MM_INPUT_START, MM_REGION_SIZE};
-    (MM_BYTECODE_START..MM_INPUT_START + MM_REGION_SIZE).contains(&v)
+/// The value that `insn` loads, if it is the (first) instruction of a load that the compiler uses
+/// for constants that do not fit in a sign-extended 32-bit immediate.
+///
+/// - `lddw`. `Analysis` joins its two halves into one value.
+/// - SBPFv2 has no `lddw`. There it is `mov32 rN, low` and then `hor64 rN, high`. If the high half
+///   is zero the compiler leaves out the `hor64`: 3 SOL in lamports is only a `mov32`, with an
+///   immediate that reads as negative. A lone `mov32` with a positive immediate is a small number,
+///   which a jump takes as its immediate.
+fn wide_constant(
+    insn: &solana_sbpf::ebpf::Insn,
+    next: Option<&solana_sbpf::ebpf::Insn>,
+    version: solana_sbpf::program::SBPFVersion,
+) -> Option<u64> {
+    use solana_sbpf::ebpf;
+    if !version.disable_lddw() {
+        return (insn.opc == ebpf::LD_DW_IMM).then_some(insn.imm as u64);
+    }
+    if insn.opc != ebpf::MOV32_IMM {
+        return None;
+    }
+    let low = insn.imm as u32 as u64;
+    match next {
+        Some(n) if n.opc == ebpf::HOR64_IMM && n.dst == insn.dst => {
+            Some((n.imm as u64) << 32 | low)
+        }
+        _ => (insn.imm < 0).then_some(low),
+    }
+}
+
+/// True if `v` is an address in the read-only data, bytecode, stack, heap or input region.
+/// Programs load such addresses as 64-bit constants, for example their read-only data and the heap
+/// start. An address is less than `MAX_ACCOUNT_DATA_LEN` (10 MiB) past its region start: a program
+/// is stored in an account, so its code and data are not larger, and the heap and stack are
+/// smaller. A number such as 10 SOL in lamports is much farther from a region start.
+///
+/// Read-only data has its own region from SBPFv3 on, at address 0. A small value is an address
+/// there, and not a number: the compiler does not use a 64-bit load for a small number. Before
+/// SBPFv3 the read-only data is in the bytecode region.
+fn is_vm_address(v: u64, version: solana_sbpf::program::SBPFVersion) -> bool {
+    use solana_sbpf::ebpf::{MM_BYTECODE_START, MM_INPUT_START, MM_REGION_SIZE, MM_RODATA_START};
+    let first_region = if version.enable_lower_rodata_vaddr() {
+        MM_RODATA_START
+    } else {
+        MM_BYTECODE_START
+    };
+    (first_region..MM_INPUT_START + MM_REGION_SIZE).contains(&v)
         && v % MM_REGION_SIZE < solana_transaction_context::MAX_ACCOUNT_DATA_LEN
 }
 
-// The memory layout that `is_vm_address` assumes: the four regions follow each other from region
-// 1 (region 0 holds small numbers), and 10 MiB fits in a region. A solana-sbpf update that
-// changes this fails the build here.
+// The memory layout that `is_vm_address` assumes: the five regions follow each other from address
+// 0, and 10 MiB fits in a region. A solana-sbpf update that changes this fails the build here.
 const _: () = {
     use solana_sbpf::ebpf::{
-        MM_BYTECODE_START, MM_HEAP_START, MM_INPUT_START, MM_REGION_SIZE, MM_STACK_START,
+        MM_BYTECODE_START, MM_HEAP_START, MM_INPUT_START, MM_REGION_SIZE, MM_RODATA_START,
+        MM_STACK_START,
     };
-    assert!(MM_BYTECODE_START == MM_REGION_SIZE);
+    assert!(MM_RODATA_START == 0);
+    assert!(MM_BYTECODE_START == MM_RODATA_START + MM_REGION_SIZE);
     assert!(MM_STACK_START == MM_BYTECODE_START + MM_REGION_SIZE);
     assert!(MM_HEAP_START == MM_STACK_START + MM_REGION_SIZE);
     assert!(MM_INPUT_START == MM_HEAP_START + MM_REGION_SIZE);
@@ -2100,10 +2138,11 @@ impl TestContext {
         }
 
         let version = executable.get_sbpf_version();
-        let mut constants: Vec<u64> = analysis
-            .instructions
+        let instructions = &analysis.instructions;
+        let mut constants: Vec<u64> = instructions
             .iter()
-            .flat_map(|insn| comparison_constants(insn, version))
+            .enumerate()
+            .flat_map(|(i, insn)| comparison_constants(insn, instructions.get(i + 1), version))
             .collect();
         constants.sort_unstable();
         constants.dedup();
@@ -6072,7 +6111,10 @@ mod tests {
         let c = ctx.get_comparison_constants();
         assert!(c.len() > 100, "an Anchor program has many: {}", c.len());
         // The loader writes the addresses of read-only data into `lddw` instructions.
-        assert!(!c.iter().any(|&v| is_vm_address(v)), "no VM addresses");
+        assert!(
+            !c.iter().any(|&v| is_vm_address(v, SBPFVersion::V0)),
+            "no VM addresses"
+        );
     }
 
     use solana_sbpf::program::SBPFVersion;
@@ -6134,6 +6176,69 @@ mod tests {
     }
 
     #[test]
+    fn asm_v2_loads_give_their_constants() {
+        // What the compiler emits for SBPFv2, which has no `lddw`.
+        let src = "
+            mov32 r2, 0x55667788
+            hor64 r2, 0x11223344
+            jne r1, r2, end
+            mov32 r2, 1410065408
+            hor64 r2, 2
+            jne r1, r2, end
+            mov32 r2, 0
+            hor64 r2, 5
+            jne r1, r2, end
+            mov32 r2, -2
+            hor64 r2, 7
+            jne r1, r2, end
+            mov32 r2, 1294967296
+            hor64 r2, -1
+            jne r1, r2, end
+            mov32 r2, -1294967296
+            jlt r1, r2, end
+            mov32 r3, 0x120
+            hor64 r3, 1
+            mov32 r4, 0
+            hor64 r4, 3
+            mov32 r5, 77
+            end:
+            exit";
+        // Sorted: 3 SOL in lamports (a lone `mov32`), 10 SOL, the zero low half, the negative low
+        // half, the 64-bit constant, -3 SOL. The read-only data address, the heap start and the
+        // small number add nothing.
+        assert_eq!(
+            asm_constants(SBPFVersion::V2, src),
+            [
+                3_000_000_000,
+                10_000_000_000,
+                0x5_0000_0000,
+                0x7_ffff_fffe,
+                0x1122_3344_5566_7788,
+                (-3_000_000_000i64) as u64,
+            ]
+        );
+    }
+
+    #[test]
+    fn asm_v2_load_halves_must_match() {
+        // The `hor64` is for another register, so the two are not one constant.
+        let src = "mov32 r2, 5\n hor64 r3, 9\n mov32 r2, -5\n hor64 r3, 9\n exit";
+        assert_eq!(asm_constants(SBPFVersion::V2, src), [0xffff_fffb]);
+        // Outside of SBPFv2 a `mov32` is ordinary 32-bit arithmetic.
+        for version in [SBPFVersion::V0, SBPFVersion::V3] {
+            assert!(asm_constants(version, "mov32 r2, -5\n exit").is_empty());
+        }
+    }
+
+    #[test]
+    fn asm_v3_read_only_data_addresses_are_not_constants() {
+        // SBPFv3 puts the read-only data at address 0.
+        let src = "lddw r2, 0x120\n lddw r3, 0x100000120\n lddw r4, 3000000000\n exit";
+        assert_eq!(asm_constants(SBPFVersion::V3, src), [3_000_000_000]);
+        assert_eq!(asm_constants(SBPFVersion::V0, src), [0x120, 3_000_000_000]);
+    }
+
+    #[test]
     fn is_vm_address_edges() {
         use solana_sbpf::ebpf::{MM_BYTECODE_START, MM_INPUT_START, MM_REGION_SIZE};
         use solana_transaction_context::MAX_ACCOUNT_DATA_LEN as MAX;
@@ -6147,8 +6252,17 @@ mod tests {
             (MM_INPUT_START + MAX, false),
             (MM_INPUT_START + MM_REGION_SIZE, false),
         ] {
-            assert_eq!(is_vm_address(v), address, "{v:#x}");
+            assert_eq!(is_vm_address(v, SBPFVersion::V0), address, "{v:#x}");
+            // SBPFv3 adds the read-only data region at address 0.
+            let in_rodata = v < MAX;
+            assert_eq!(
+                is_vm_address(v, SBPFVersion::V3),
+                address || in_rodata,
+                "{v:#x} in SBPFv3"
+            );
         }
+        assert!(is_vm_address(0, SBPFVersion::V3));
+        assert!(!is_vm_address(MAX, SBPFVersion::V3));
     }
 
     #[test]
