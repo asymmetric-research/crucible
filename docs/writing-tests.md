@@ -109,14 +109,29 @@ pub fn action_stake(
 ) { }
 ```
 
+`start..=end` includes the end, up to the maximum of the type (`0..=u64::MAX`). A parameter without
+a `#[range]` takes all values of its type. The exception is `Option<u64>` and `Option<usize>`: they
+do not take `Some(MAX)`, because inputs store `None` as that value.
+
 ---
 
-## Auto-Dictionary
+## Magic Values
 
-Set `FUZZ_DICT=1` to let integer parameters (`u8` to `u64`, `i8` to `i64`, `usize`) take the
-constants the program compares against: the conditional-jump immediates and 64-bit loads in its
-code. The log shows `[DICT] seeded with N constants`. A parameter still keeps to its `#[range]`.
-It is off by default.
+A check such as `amount == 918_273_645` is almost never passed by a random value. With
+`--magic-values`, the fuzzer reads the constants that the program compares against from its binary,
+and tries them as parameter values:
+
+```bash
+crucible run myproject invariant_test --release --magic-values
+```
+
+- **Parameters:** action parameters of type `u8` to `u64`, `i8` to `i64` and `usize`. They still keep
+  to their `#[range]`. Simple `#[crucible_fuzz]` tests do not use the constants.
+- **Constants:** the conditional-jump immediates and the 64-bit loads in the code of every program
+  that the fixture loads. The log shows `[DICT] seeded with N constants`.
+- **Modes:** stateless and stateful, with one worker or many (`-j N`).
+
+It is off by default. For a harness binary that you run directly, set `FUZZ_DICT=1`.
 
 ---
 
