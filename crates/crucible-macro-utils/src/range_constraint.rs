@@ -110,7 +110,11 @@ impl RangeConstraint {
         Ok(())
     }
 
-    /// Generate constraint code for a dereferenced field: `*field_name = start + (*field_name % range_size)`
+    /// Generate constraint code for a dereferenced field. A value in the range stays as it is; any
+    /// other value wraps into the range: `*field = start + (*field mod range_size)`.
+    ///
+    /// The mutators already keep their values in the range, and pick some of them on purpose
+    /// (boundaries, dictionary constants), so this must not move them.
     ///
     /// Used by `#[fuzz_fixture]` for enum variant fields.
     pub fn generate_constraint_expr(
@@ -118,48 +122,55 @@ impl RangeConstraint {
         field_name: &syn::Ident,
         field_type: &syn::Type,
     ) -> proc_macro2::TokenStream {
-        // Optimized path: if both bounds are known literals, use the original
-        // compile-time-computed constants (handles full-range no-op for inclusive).
-        if let (Some(start_val), Some(end_val)) = (self.start_literal, self.end_literal) {
-            let range_size = if self.inclusive {
-                match end_val
-                    .checked_sub(start_val)
-                    .and_then(|d| d.checked_add(1))
-                {
-                    Some(rs) => rs,
-                    None => {
-                        // Full type range — no constraint needed
-                        return quote! {};
-                    }
-                }
+        let (start, is_above, range_size) =
+            if let (Some(start_val), Some(end_val)) = (self.start_literal, self.end_literal) {
+                // Both bounds are literals: compute at macro time. `from_attr` checked their order.
+                let last = if self.inclusive {
+                    end_val
+                } else {
+                    end_val.saturating_sub(1)
+                };
+                let Some(range_size) = last.checked_sub(start_val).and_then(|d| d.checked_add(1))
+                else {
+                    // Full u128 range — no constraint needed
+                    return quote! {};
+                };
+                (
+                    quote! { #start_val },
+                    quote! { *#field_name > (#last as #field_type) },
+                    quote! { (#range_size as #field_type) },
+                )
             } else {
-                end_val - start_val
-            };
-            return quote! {
-                *#field_name = (#start_val as #field_type) + (*#field_name % (#range_size as #field_type));
-            };
-        }
-
-        // Expression path: emit code that evaluates at compile/runtime.
-        let start = &self.start_expr;
-        let end = &self.end_expr;
-        if self.inclusive {
-            // Use wrapping arithmetic to handle the full-range edge case at runtime.
-            quote! {
-                {
-                    let __rc_start = (#start) as #field_type;
-                    let __rc_size = ((#end) as #field_type).wrapping_sub(__rc_start).wrapping_add(1);
-                    if __rc_size != 0 {
-                        *#field_name = __rc_start + (*#field_name % __rc_size);
-                    }
+                // Expressions: compute at compile/runtime.
+                let start = &self.start_expr;
+                let end = &self.end_expr;
+                if self.inclusive {
+                    (
+                        quote! { (#start) },
+                        quote! { *#field_name > ((#end) as #field_type) },
+                        quote! { ((#end) as #field_type).wrapping_sub(__rc_start).wrapping_add(1) },
+                    )
+                } else {
+                    (
+                        quote! { (#start) },
+                        quote! { *#field_name >= ((#end) as #field_type) },
+                        quote! { ((#end) as #field_type).wrapping_sub(__rc_start) },
+                    )
                 }
-            }
-        } else {
-            quote! {
-                {
-                    let __rc_start = (#start) as #field_type;
-                    let __rc_size = ((#end) as #field_type) - __rc_start;
-                    *#field_name = __rc_start + (*#field_name % __rc_size);
+            };
+
+        // A size that does not fit in the type is 0 if the range covers the type (nothing to do),
+        // or negative for a signed type (the value goes to the start).
+        quote! {
+            {
+                let __rc_start = #start as #field_type;
+                if *#field_name < __rc_start || #is_above {
+                    let __rc_size = #range_size;
+                    if __rc_size > 0 {
+                        *#field_name = __rc_start + (*#field_name).rem_euclid(__rc_size);
+                    } else if __rc_size != 0 {
+                        *#field_name = __rc_start;
+                    }
                 }
             }
         }
@@ -249,6 +260,25 @@ impl RangeConstraint {
                 }
             }
         }
+    }
+
+    /// Returns `(lo, hi)` as token streams cast to the given type, both inclusive.
+    ///
+    /// An inclusive range can end at the maximum of the type (`0..=u64::MAX`), which
+    /// [`Self::exclusive_bounds`] cannot express.
+    pub fn inclusive_bounds(
+        &self,
+        cast_type: &proc_macro2::TokenStream,
+    ) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+        let start = &self.start_expr;
+        let end = &self.end_expr;
+        let lo = quote! { ((#start) as #cast_type) };
+        let hi = if self.inclusive {
+            quote! { ((#end) as #cast_type) }
+        } else {
+            quote! { ((#end) as #cast_type).saturating_sub(1) }
+        };
+        (lo, hi)
     }
 
     /// Returns `(lo, hi_exclusive)` as token streams cast to the given type.

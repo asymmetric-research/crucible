@@ -45,22 +45,22 @@ impl Dictionary {
         Dictionary { unsigned, signed }
     }
 
-    /// A value in `[lo, hi)`, or None.
+    /// A value in `[lo, hi]`, or None.
     pub fn pick_u64<R: Rand>(&self, lo: u64, hi: u64, rng: &mut R) -> Option<u64> {
         pick(&self.unsigned, lo, hi, rng)
     }
 
-    /// A signed reading in `[lo, hi)`, or None.
+    /// A signed reading in `[lo, hi]`, or None.
     pub fn pick_i64<R: Rand>(&self, lo: i64, hi: i64, rng: &mut R) -> Option<i64> {
         pick(&self.signed, lo, hi, rng)
     }
 }
 
-/// Find the values in `[lo, hi)` by binary search and take one with one RNG draw, so the same
+/// Find the values in `[lo, hi]` by binary search and take one with one RNG draw, so the same
 /// seed gives the same picks.
 fn pick<T: Copy + Ord, R: Rand>(sorted: &[T], lo: T, hi: T, rng: &mut R) -> Option<T> {
     let from = sorted.partition_point(|&v| v < lo);
-    let to = sorted.partition_point(|&v| v < hi);
+    let to = sorted.partition_point(|&v| v <= hi);
     (from < to).then(|| sorted[from + rand_below(rng, to - from)])
 }
 
@@ -91,13 +91,22 @@ mod tests {
     }
 
     #[test]
-    fn picks_include_lo_and_exclude_hi() {
+    fn picks_include_both_bounds() {
         let d = Dictionary::new([99, 100, 150, 200, 201]);
         let mut rng = StdRand::with_seed(2);
         let picks: std::collections::BTreeSet<u64> = (0..100)
             .map(|_| d.pick_u64(100, 200, &mut rng).unwrap())
             .collect();
-        assert_eq!(picks, [100, 150].into());
+        assert_eq!(picks, [100, 150, 200].into());
+    }
+
+    #[test]
+    fn picks_the_type_maximum() {
+        // `amount == u64::MAX` is a common "use the full balance" check.
+        let d = Dictionary::new([u64::MAX, i64::MAX as u64]);
+        let mut rng = StdRand::with_seed(2);
+        assert_eq!(d.pick_u64(u64::MAX, u64::MAX, &mut rng), Some(u64::MAX));
+        assert_eq!(d.pick_i64(i64::MAX, i64::MAX, &mut rng), Some(i64::MAX));
     }
 
     #[test]
