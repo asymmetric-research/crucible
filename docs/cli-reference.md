@@ -29,6 +29,7 @@ crucible run <program_name> <test_name> [OPTIONS]
 | `--seed <N>` | Random seed for reproducible fuzzing |
 | `--symbols <PATH>` | Path to debug binary with DWARF symbols (for source-level coverage) |
 | `--no-tracing` | Disable SVM register tracing (~2x faster, no coverage) |
+| `--magic-values` | Try the constants the program compares against as integer parameter values (see [Magic Values](writing-tests.md#magic-values)) |
 | `--mutate-accounts` | Enable the constraint-check engine (account-mutation probes for missing security checks; see [Constraint-Check Engine](constraint-check-engine.md)) |
 | `--stop-on-crash` | Stop fuzzing on first crash |
 | `--max-actions <N>` | Max actions per iteration (default: 8 stateless, 100 stateful) |
@@ -75,6 +76,9 @@ crucible run myproject invariant_test --release --stateful
 
 # Stateful with custom depth and multi-core
 crucible run myproject invariant_test --release --stateful --max-depth 20 -j 4
+
+# Try the constants the program compares against (also works with --stateful and -j)
+crucible run myproject invariant_test --release --magic-values
 ```
 
 **Environment variables:**
@@ -83,6 +87,7 @@ crucible run myproject invariant_test --release --stateful --max-depth 20 -j 4
 |----------|-------------|
 | `FUZZ_VERBOSE=1` | Enable verbose harness output |
 | `FUZZ_STATS_CSV=<path>` | Write per-second stats to CSV file for benchmarking |
+| `FUZZ_DICT=1` | Same as `--magic-values`, for a harness binary that you run directly |
 
 ## `crucible list`
 

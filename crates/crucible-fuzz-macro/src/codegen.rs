@@ -17,6 +17,20 @@ pub fn init_coverage_totals(mod_name: &syn::Ident) -> proc_macro2::TokenStream {
     }
 }
 
+/// Seed the auto-dictionary (`FUZZ_DICT`) with the comparison constants of the programs that
+/// `setup()` loaded into the `contexts`. It runs once per process, before workers start, so each
+/// worker has the seed.
+pub fn seed_dictionary(contexts: &[syn::Ident]) -> proc_macro2::TokenStream {
+    quote! {
+        if crucible_fuzzer::dictionary::enabled() {
+            let mut __constants = std::collections::BTreeSet::<u64>::new();
+            #(__constants.extend(template_fixture.#contexts.get_comparison_constants());)*
+            crucible_fuzzer::dictionary::seed(__constants.iter().copied());
+            eprintln!("[DICT] seeded with {} constants", __constants.len());
+        }
+    }
+}
+
 pub fn init_program_binaries(mod_name: &syn::Ident) -> proc_macro2::TokenStream {
     quote! {
         let mut program_binaries: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
@@ -882,6 +896,20 @@ mod tests {
         assert!(
             output.contains("template_fixture . ctx_b . take_snapshot"),
             "should snapshot ctx_b"
+        );
+    }
+
+    #[test]
+    fn seed_dictionary_reads_every_context() {
+        let contexts = vec![format_ident!("ctx"), format_ident!("ctx_b")];
+        let output = ts(seed_dictionary(&contexts));
+        assert!(
+            output.contains("template_fixture . ctx . get_comparison_constants"),
+            "should read ctx"
+        );
+        assert!(
+            output.contains("template_fixture . ctx_b . get_comparison_constants"),
+            "should read ctx_b"
         );
     }
 

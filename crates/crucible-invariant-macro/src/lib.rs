@@ -139,68 +139,88 @@ fn field_byte_size(kind: &FieldTypeKind, max_len: Option<usize>) -> usize {
 
 // ── helpers that produce *expressions* (no trailing comma / semicolon) ──
 
+/// Inclusive bounds of a parameter, cast to `wide`, the type that the `gen_*_inclusive` and
+/// `mutate_*_inclusive` helpers take: the `#[range]`, or else all of `ty`.
+///
+/// `in_option` is for an `Option<T>` parameter. Its `None` is serialized as `u64::MAX`, so a `T` of
+/// that width must not use the value: `Some(u64::MAX)` would become `None`.
+fn param_bounds(
+    constraint: Option<&RangeConstraint>,
+    ty: &proc_macro2::TokenStream,
+    wide: &proc_macro2::TokenStream,
+    in_option: bool,
+) -> (proc_macro2::TokenStream, proc_macro2::TokenStream) {
+    let (lo, hi) = match constraint {
+        Some(c) => c.inclusive_bounds(wide),
+        None => (
+            quote! { (#ty::MIN as #wide) },
+            quote! { (#ty::MAX as #wide) },
+        ),
+    };
+    if in_option {
+        (lo, quote! { #hi.min(#wide::MAX - 1) })
+    } else {
+        (lo, hi)
+    }
+}
+
 /// Expression that produces a random value of the given inner kind.
 fn gen_inner_random_expr(
     inner_kind: &FieldTypeKind,
     inner_ty: Option<&Type>,
     constraint: Option<&RangeConstraint>,
+    in_option: bool,
 ) -> proc_macro2::TokenStream {
-    match (inner_kind, constraint) {
+    match inner_kind {
         // u64 — boundary-aware generation
-        (FieldTypeKind::U64, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { u64 });
-            quote! { crucible_fuzzer::gen_u64(rng, #lo, #hi) }
+        FieldTypeKind::U64 => {
+            let wide = quote! { u64 };
+            let (lo, hi) = param_bounds(constraint, &wide, &wide, in_option);
+            quote! { crucible_fuzzer::gen_u64_inclusive(rng, #lo, #hi) }
         }
-        (FieldTypeKind::U64, None) => quote! { crucible_fuzzer::gen_u64(rng, 0, u64::MAX) },
         // u128 — boundary-aware generation
-        (FieldTypeKind::U128, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { u128 });
-            quote! { crucible_fuzzer::gen_u128(rng, #lo, #hi) }
-        }
-        (FieldTypeKind::U128, None) => quote! { crucible_fuzzer::gen_u128(rng, 0, u128::MAX) },
-        // u8/u16/u32 — boundary-aware via gen_u64 then cast
-        (FieldTypeKind::U8 | FieldTypeKind::U16 | FieldTypeKind::U32, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { u64 });
+        FieldTypeKind::U128 => match constraint {
+            Some(c) => {
+                let (lo, hi) = c.exclusive_bounds(&quote! { u128 });
+                quote! { crucible_fuzzer::gen_u128(rng, #lo, #hi) }
+            }
+            None => quote! { crucible_fuzzer::gen_u128(rng, 0, u128::MAX) },
+        },
+        // u8/u16/u32 — boundary-aware via gen_u64_inclusive then cast
+        FieldTypeKind::U8 | FieldTypeKind::U16 | FieldTypeKind::U32 => {
             let ty = inner_ty.expect("small unsigned needs inner_ty");
-            quote! { crucible_fuzzer::gen_u64(rng, #lo, #hi) as #ty }
-        }
-        (FieldTypeKind::U8 | FieldTypeKind::U16 | FieldTypeKind::U32, None) => {
-            let ty = inner_ty.expect("small unsigned needs inner_ty");
-            quote! { crucible_fuzzer::gen_u64(rng, 0, (#ty::MAX as u64) + 1) as #ty }
+            let (lo, hi) = param_bounds(constraint, &quote! { #ty }, &quote! { u64 }, false);
+            quote! { crucible_fuzzer::gen_u64_inclusive(rng, #lo, #hi) as #ty }
         }
         // i64 — boundary-aware generation
-        (FieldTypeKind::I64, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { i64 });
-            quote! { crucible_fuzzer::gen_i64(rng, #lo, #hi) }
+        FieldTypeKind::I64 => {
+            let wide = quote! { i64 };
+            let (lo, hi) = param_bounds(constraint, &wide, &wide, false);
+            quote! { crucible_fuzzer::gen_i64_inclusive(rng, #lo, #hi) }
         }
-        (FieldTypeKind::I64, None) => quote! { crucible_fuzzer::gen_i64(rng, i64::MIN, i64::MAX) },
         // i128 — boundary-aware generation
-        (FieldTypeKind::I128, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { i128 });
-            quote! { crucible_fuzzer::gen_i128(rng, #lo, #hi) }
-        }
-        (FieldTypeKind::I128, None) => {
-            quote! { crucible_fuzzer::gen_i128(rng, i128::MIN, i128::MAX) }
-        }
-        // i8/i16/i32 — boundary-aware via gen_i64 then cast
-        (FieldTypeKind::I8 | FieldTypeKind::I16 | FieldTypeKind::I32, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { i64 });
+        FieldTypeKind::I128 => match constraint {
+            Some(c) => {
+                let (lo, hi) = c.exclusive_bounds(&quote! { i128 });
+                quote! { crucible_fuzzer::gen_i128(rng, #lo, #hi) }
+            }
+            None => quote! { crucible_fuzzer::gen_i128(rng, i128::MIN, i128::MAX) },
+        },
+        // i8/i16/i32 — boundary-aware via gen_i64_inclusive then cast
+        FieldTypeKind::I8 | FieldTypeKind::I16 | FieldTypeKind::I32 => {
             let ty = inner_ty.expect("small signed needs inner_ty");
-            quote! { crucible_fuzzer::gen_i64(rng, #lo, #hi) as #ty }
-        }
-        (FieldTypeKind::I8 | FieldTypeKind::I16 | FieldTypeKind::I32, None) => {
-            let ty = inner_ty.expect("small signed needs inner_ty");
-            quote! { crucible_fuzzer::gen_i64(rng, #ty::MIN as i64, (#ty::MAX as i64) + 1) as #ty }
+            let (lo, hi) = param_bounds(constraint, &quote! { #ty }, &quote! { i64 }, false);
+            quote! { crucible_fuzzer::gen_i64_inclusive(rng, #lo, #hi) as #ty }
         }
         // usize — boundary-aware generation
-        (FieldTypeKind::Usize, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { usize });
-            quote! { crucible_fuzzer::gen_usize(rng, #lo, #hi) }
+        FieldTypeKind::Usize => {
+            let wide = quote! { usize };
+            let (lo, hi) = param_bounds(constraint, &wide, &wide, in_option);
+            quote! { crucible_fuzzer::gen_usize_inclusive(rng, #lo, #hi) }
         }
-        (FieldTypeKind::Usize, None) => quote! { crucible_fuzzer::gen_usize(rng, 0, usize::MAX) },
         // bool — no boundary concept
-        (FieldTypeKind::Bool, _) => quote! { crucible_fuzzer::rand_below(rng, 2) == 1 },
-        (FieldTypeKind::Option(_), _) | (FieldTypeKind::Vec(_), _) => {
+        FieldTypeKind::Bool => quote! { crucible_fuzzer::rand_below(rng, 2) == 1 },
+        FieldTypeKind::Option(_) | FieldTypeKind::Vec(_) => {
             unreachable!("handled at top level")
         }
     }
@@ -213,83 +233,74 @@ fn gen_inner_mutate_stmt(
     inner_ty: Option<&Type>,
     ref_tok: &proc_macro2::TokenStream,
     constraint: Option<&RangeConstraint>,
+    in_option: bool,
 ) -> proc_macro2::TokenStream {
-    match (inner_kind, constraint) {
+    match inner_kind {
         // u64 — direct call
-        (FieldTypeKind::U64, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { u64 });
-            quote! { crucible_fuzzer::mutate_u64(#ref_tok, #lo, #hi, rng); }
-        }
-        (FieldTypeKind::U64, None) => {
-            quote! { crucible_fuzzer::mutate_u64(#ref_tok, 0, u64::MAX, rng); }
+        FieldTypeKind::U64 => {
+            let wide = quote! { u64 };
+            let (lo, hi) = param_bounds(constraint, &wide, &wide, in_option);
+            quote! { crucible_fuzzer::mutate_u64_inclusive(#ref_tok, #lo, #hi, rng); }
         }
         // u128 — direct call
-        (FieldTypeKind::U128, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { u128 });
-            quote! { crucible_fuzzer::mutate_u128(#ref_tok, #lo, #hi, rng); }
-        }
-        (FieldTypeKind::U128, None) => {
-            quote! { crucible_fuzzer::mutate_u128(#ref_tok, 0, u128::MAX, rng); }
-        }
+        FieldTypeKind::U128 => match constraint {
+            Some(c) => {
+                let (lo, hi) = c.exclusive_bounds(&quote! { u128 });
+                quote! { crucible_fuzzer::mutate_u128(#ref_tok, #lo, #hi, rng); }
+            }
+            None => quote! { crucible_fuzzer::mutate_u128(#ref_tok, 0, u128::MAX, rng); },
+        },
         // u8/u16/u32 — widen to u64, mutate, narrow back
-        (FieldTypeKind::U8 | FieldTypeKind::U16 | FieldTypeKind::U32, c) => {
+        FieldTypeKind::U8 | FieldTypeKind::U16 | FieldTypeKind::U32 => {
             let ty = inner_ty.expect("small unsigned needs inner_ty");
-            let (lo, hi) = match c {
-                Some(c) => c.exclusive_bounds(&quote! { u64 }),
-                None => (quote! { 0u64 }, quote! { (#ty::MAX as u64) + 1 }),
-            };
+            let (lo, hi) = param_bounds(constraint, &quote! { #ty }, &quote! { u64 }, false);
             quote! {
                 {
                     let mut __w = *#ref_tok as u64;
-                    crucible_fuzzer::mutate_u64(&mut __w, #lo, #hi, rng);
+                    crucible_fuzzer::mutate_u64_inclusive(&mut __w, #lo, #hi, rng);
                     *#ref_tok = __w as #ty;
                 }
             }
         }
         // i64 — direct call
-        (FieldTypeKind::I64, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { i64 });
-            quote! { crucible_fuzzer::mutate_i64(#ref_tok, #lo, #hi, rng); }
-        }
-        (FieldTypeKind::I64, None) => {
-            quote! { crucible_fuzzer::mutate_i64(#ref_tok, i64::MIN, i64::MAX, rng); }
+        FieldTypeKind::I64 => {
+            let wide = quote! { i64 };
+            let (lo, hi) = param_bounds(constraint, &wide, &wide, false);
+            quote! { crucible_fuzzer::mutate_i64_inclusive(#ref_tok, #lo, #hi, rng); }
         }
         // i128 — direct call
-        (FieldTypeKind::I128, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { i128 });
-            quote! { crucible_fuzzer::mutate_i128(#ref_tok, #lo, #hi, rng); }
-        }
-        (FieldTypeKind::I128, None) => {
-            quote! { crucible_fuzzer::mutate_i128(#ref_tok, i128::MIN, i128::MAX, rng); }
-        }
+        FieldTypeKind::I128 => match constraint {
+            Some(c) => {
+                let (lo, hi) = c.exclusive_bounds(&quote! { i128 });
+                quote! { crucible_fuzzer::mutate_i128(#ref_tok, #lo, #hi, rng); }
+            }
+            None => {
+                quote! { crucible_fuzzer::mutate_i128(#ref_tok, i128::MIN, i128::MAX, rng); }
+            }
+        },
         // i8/i16/i32 — widen to i64, mutate, narrow back
-        (FieldTypeKind::I8 | FieldTypeKind::I16 | FieldTypeKind::I32, c) => {
+        FieldTypeKind::I8 | FieldTypeKind::I16 | FieldTypeKind::I32 => {
             let ty = inner_ty.expect("small signed needs inner_ty");
-            let (lo, hi) = match c {
-                Some(c) => c.exclusive_bounds(&quote! { i64 }),
-                None => (quote! { #ty::MIN as i64 }, quote! { (#ty::MAX as i64) + 1 }),
-            };
+            let (lo, hi) = param_bounds(constraint, &quote! { #ty }, &quote! { i64 }, false);
             quote! {
                 {
                     let mut __w = *#ref_tok as i64;
-                    crucible_fuzzer::mutate_i64(&mut __w, #lo, #hi, rng);
+                    crucible_fuzzer::mutate_i64_inclusive(&mut __w, #lo, #hi, rng);
                     *#ref_tok = __w as #ty;
                 }
             }
         }
         // usize — dedicated function
-        (FieldTypeKind::Usize, Some(c)) => {
-            let (lo, hi) = c.exclusive_bounds(&quote! { usize });
-            quote! { crucible_fuzzer::mutate_usize(#ref_tok, #lo, #hi, rng); }
-        }
-        (FieldTypeKind::Usize, None) => {
-            quote! { crucible_fuzzer::mutate_usize(#ref_tok, 0, usize::MAX, rng); }
+        FieldTypeKind::Usize => {
+            let wide = quote! { usize };
+            let (lo, hi) = param_bounds(constraint, &wide, &wide, in_option);
+            quote! { crucible_fuzzer::mutate_usize_inclusive(#ref_tok, #lo, #hi, rng); }
         }
         // bool
-        (FieldTypeKind::Bool, _) => {
+        FieldTypeKind::Bool => {
             quote! { crucible_fuzzer::mutate_bool(#ref_tok, rng); }
         }
-        (FieldTypeKind::Option(_), _) | (FieldTypeKind::Vec(_), _) => {
+        FieldTypeKind::Option(_) | FieldTypeKind::Vec(_) => {
             unreachable!("handled at top level")
         }
     }
@@ -309,7 +320,7 @@ fn gen_random_field_code(
     if let FieldTypeKind::Vec(ref inner_kind) = kind {
         let ml = max_len.unwrap_or(8);
         let inner_ty = extract_vec_inner(ty);
-        let inner_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint);
+        let inner_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint, false);
         return quote! {
             #name: {
                 let __len = crucible_fuzzer::rand_below(rng, #ml + 1);
@@ -327,7 +338,7 @@ fn gen_random_field_code(
     } else {
         Some(ty)
     };
-    let inner_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint);
+    let inner_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint, is_option);
 
     if is_option {
         quote! { #name: if crucible_fuzzer::rand_below(rng, 4) == 0 { None } else { Some(#inner_expr) }, }
@@ -349,9 +360,10 @@ fn gen_mutate_field_code(
     if let FieldTypeKind::Vec(ref inner_kind) = kind {
         let ml = max_len.unwrap_or(8);
         let inner_ty = extract_vec_inner(ty);
-        let inner_random_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint);
+        let inner_random_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint, false);
         let elem_ref = quote! { &mut #name[__idx] };
-        let inner_mutate = gen_inner_mutate_stmt(inner_kind, inner_ty, &elem_ref, constraint);
+        let inner_mutate =
+            gen_inner_mutate_stmt(inner_kind, inner_ty, &elem_ref, constraint, false);
         return quote! {
             #field_idx => {
                 if crucible_fuzzer::rand_below(rng, 100) < 20 {
@@ -378,9 +390,9 @@ fn gen_mutate_field_code(
 
     if is_option {
         let inner_ty = extract_option_inner(ty);
-        let random_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint);
+        let random_expr = gen_inner_random_expr(inner_kind, inner_ty, constraint, true);
         let inner_ref = quote! { __inner };
-        let mutate_stmt = gen_inner_mutate_stmt(inner_kind, inner_ty, &inner_ref, constraint);
+        let mutate_stmt = gen_inner_mutate_stmt(inner_kind, inner_ty, &inner_ref, constraint, true);
         quote! {
             #field_idx => {
                 if crucible_fuzzer::rand_below(rng, 100) < 15 {
@@ -396,7 +408,7 @@ fn gen_mutate_field_code(
         }
     } else {
         let ref_tok = quote! { #name };
-        let mutate_stmt = gen_inner_mutate_stmt(inner_kind, Some(ty), &ref_tok, constraint);
+        let mutate_stmt = gen_inner_mutate_stmt(inner_kind, Some(ty), &ref_tok, constraint, false);
         quote! { #field_idx => { #mutate_stmt }, }
     }
 }
