@@ -82,6 +82,9 @@ pub enum FuzzCmd {
         /// Disable SVM register tracing for higher throughput (no coverage guidance)
         #[arg(long)]
         no_tracing: bool,
+        /// Try the constants the program compares against as integer parameter values
+        #[arg(long)]
+        magic_values: bool,
         /// Enable account-mutation probes for missing account checks
         #[arg(long)]
         mutate_accounts: bool,
@@ -232,6 +235,7 @@ pub fn run(cli: Cli) -> Result<()> {
             stop_on_crash,
             max_actions,
             no_tracing,
+            magic_values,
             mutate_accounts,
             stateful,
             max_depth,
@@ -261,6 +265,7 @@ pub fn run(cli: Cli) -> Result<()> {
             stop_on_crash,
             max_actions,
             no_tracing,
+            magic_values,
             mutate_accounts,
             stateful,
             max_depth,
@@ -456,6 +461,7 @@ fn fuzz_run(
     stop_on_crash: bool,
     max_actions: Option<usize>,
     no_tracing: bool,
+    magic_values: bool,
     mutate_accounts: bool,
     stateful: bool,
     max_depth: Option<u32>,
@@ -705,6 +711,11 @@ fn fuzz_run(
     if no_tracing {
         cmd.env("FUZZ_NO_TRACING", "1");
         println!("[FUZZ] Tracing disabled: no coverage guidance, maximum throughput");
+    }
+
+    if magic_values {
+        cmd.env("FUZZ_DICT", "1");
+        println!("[FUZZ] Magic values enabled (constants the program compares against)");
     }
 
     if mutate_accounts {

@@ -1359,6 +1359,32 @@ fn test_run_no_tracing_message() {
 }
 
 #[test]
+fn test_run_magic_values_message() {
+    ensure_cli_built();
+    let temp = TempDir::new().unwrap();
+    create_stub_fuzz_dir(temp.path(), "test_prog", &["test_feature"]);
+
+    let run = |extra: &[&str]| {
+        let mut args = vec!["run", "test_prog", "test_feature", "--dry-run"];
+        args.extend_from_slice(extra);
+        let output = run_crucible_in(temp.path(), &args);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let on = run(&["--magic-values"]);
+    assert!(
+        on.contains("Magic values enabled"),
+        "expected 'Magic values enabled' in stdout, got: {}",
+        on
+    );
+    let off = run(&[]);
+    assert!(
+        !off.contains("Magic values"),
+        "magic values must stay off by default, got: {}",
+        off
+    );
+}
+
+#[test]
 fn test_run_stateful_message() {
     ensure_cli_built();
     let temp = TempDir::new().unwrap();
